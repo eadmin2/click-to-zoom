@@ -668,6 +668,33 @@ function clamp(min, max, value)
     return math.max(min, math.min(max, value))
 end
 
+-- Wrapper functions to handle OBS API changes for transforms across versions
+function get_sceneitem_transform_wrapper(item, transform_struct)
+    if obs.obs_sceneitem_get_transform then
+        return obs.obs_sceneitem_get_transform(item, transform_struct)
+    elseif obs.obs_sceneitem_get_info2 then
+        return obs.obs_sceneitem_get_info2(item, transform_struct)
+    elseif obs.obs_sceneitem_get_info then
+        return obs.obs_sceneitem_get_info(item, transform_struct)
+    else
+        log("ERROR: Could not find a valid function to get scene item transform.")
+        return nil
+    end
+end
+
+function set_sceneitem_transform_wrapper(item, transform_struct)
+    if obs.obs_sceneitem_set_transform then
+        return obs.obs_sceneitem_set_transform(item, transform_struct)
+    elseif obs.obs_sceneitem_set_info2 then
+        return obs.obs_sceneitem_set_info2(item, transform_struct)
+    elseif obs.obs_sceneitem_set_info then
+        return obs.obs_sceneitem_set_info(item, transform_struct)
+    else
+        log("ERROR: Could not find a valid function to set scene item transform.")
+        return nil
+    end
+end
+
 ---
 -- Get the size and position of the monitor so that we know the top-left mouse point
 ---@param source any The OBS source
@@ -823,7 +850,7 @@ function release_sceneitem()
 
         if sceneitem_info_orig ~= nil then
             log("Transform info reset back to original")
-            obs.obs_sceneitem_get_info(sceneitem, sceneitem_info_orig)
+            set_sceneitem_transform_wrapper(sceneitem, sceneitem_info_orig)
             sceneitem_info_orig = nil
         end
 
@@ -944,13 +971,13 @@ function refresh_sceneitem(find_newest)
     if sceneitem ~= nil then
         -- Capture the original settings so we can restore them later
         sceneitem_info_orig = obs.obs_transform_info()
-        obs.obs_sceneitem_get_info(sceneitem, sceneitem_info_orig)
+        get_sceneitem_transform_wrapper(sceneitem, sceneitem_info_orig)
 
         sceneitem_crop_orig = obs.obs_sceneitem_crop()
         obs.obs_sceneitem_get_crop(sceneitem, sceneitem_crop_orig)
 
         sceneitem_info = obs.obs_transform_info()
-        obs.obs_sceneitem_get_info(sceneitem, sceneitem_info)
+        get_sceneitem_transform_wrapper(sceneitem, sceneitem_info)
 
         sceneitem_crop = obs.obs_sceneitem_crop()
         obs.obs_sceneitem_get_crop(sceneitem, sceneitem_crop)
@@ -999,7 +1026,7 @@ function refresh_sceneitem(find_newest)
             sceneitem_info.bounds.x = source_width * sceneitem_info.scale.x
             sceneitem_info.bounds.y = source_height * sceneitem_info.scale.y
 
-            obs.obs_sceneitem_set_info(sceneitem, sceneitem_info)
+            set_sceneitem_transform_wrapper(sceneitem, sceneitem_info)
 
             log("WARNING: Found existing non-boundingbox transform. This may cause issues with zooming.\n" ..
                 "         Settings have been auto converted to a bounding box scaling transfrom instead.\n" ..
