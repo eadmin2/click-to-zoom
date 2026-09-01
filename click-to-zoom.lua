@@ -32,6 +32,7 @@ local zoom_time = 0
 local zoom_target = nil
 local locked_center = nil
 local locked_last_pos = nil
+local follow_velocity = { x = 0, y = 0 }
 local hotkey_zoom_id = nil
 local hotkey_follow_id = nil
 local is_timer_running = false
@@ -47,7 +48,7 @@ local osx_mouse_location = nil
 local use_auto_follow_mouse = true
 local use_follow_outside_bounds = false
 local is_following_mouse = false
-local follow_speed = 0.1
+local follow_stiffness = 42
 local follow_border = 0
 local follow_safezone_sensitivity = 10
 local use_follow_auto_lock = false
@@ -78,6 +79,46 @@ local major = tonumber(version:match("(%d+%.%d+)")) or 0
 
 -- New: Option to auto-select source based on mouse position
 local auto_select_source_by_mouse = false
+
+function get_follow_stiffness(settings)
+    local value = obs.obs_data_get_double(settings, "follow_speed")
+    if value > 0 and value <= 1 then
+        -- Migrate the previous normalized follow-speed setting.
+        return 28 + value * 48
+    end
+    return value
+end
+
+function reset_follow_velocity()
+    follow_velocity.x = 0
+    follow_velocity.y = 0
+end
+
+function spring_step(position, velocity, target, minimum, maximum, dt, stiffness)
+    local damping = 2 * math.sqrt(stiffness)
+    -- Apply damping exponentially so residual velocity falls away cleanly.
+    velocity = velocity * math.exp(-damping * dt)
+    velocity = velocity + stiffness * (target - position) * dt
+    position = position + velocity * dt
+
+    if math.abs(target - position) < 1 and math.abs(velocity) < 1 then
+        return target, 0
+    end
+
+    if position < minimum then
+        position = minimum
+        if velocity < 0 then
+            velocity = 0
+        end
+    elseif position > maximum then
+        position = maximum
+        if velocity > 0 then
+            velocity = 0
+        end
+    end
+
+    return position, velocity
+end
 
 -- Ensure set_crop_settings is defined early so it is always available
 function set_crop_settings(crop)
@@ -156,6 +197,7 @@ function on_toggle_zoom(pressed)
                 zoom_target = { crop = crop_filter_info_orig, c = sceneitem_crop_orig }
                 if is_following_mouse then
                     is_following_mouse = false
+                    reset_follow_velocity()
                     log("Tracking mouse is off (due to zoom out)")
                 end
             else
@@ -225,8 +267,8 @@ function on_timer()
                         }
 
                         local track = {
-                            x = zoom_target.crop.w * (0.5 - (follow_border * 0.01)),
-                            y = zoom_target.crop.h * (0.5 - (follow_border * 0.01))
+                            x = zoom_target.crop.w * follow_border * 0.01,
+                            y = zoom_target.crop.h * follow_border * 0.01
                         }
 
                         if math.abs(diff.x) > track.x or math.abs(diff.y) > track.y then
@@ -243,8 +285,49 @@ function on_timer()
                     end
 
                     if locked_center == nil and (zoom_target.crop.x ~= crop_filter_info.x or zoom_target.crop.y ~= crop_filter_info.y) then
-                        crop_filter_info.x = lerp(crop_filter_info.x, zoom_target.crop.x, follow_speed)
-                        crop_filter_info.y = lerp(crop_filter_info.y, zoom_target.crop.y, follow_speed)
+                        -- Keep the cursor inside a dead zone around the current
+                        -- frame center instead of constantly chasing it.
+                        local center_x = crop_filter_info.x + crop_filter_info.w * 0.5
+                        local center_y = crop_filter_info.y + crop_filter_info.h * 0.5
+                        local deadzone_x = crop_filter_info.w * follow_border * 0.01
+                        local deadzone_y = crop_filter_info.h * follow_border * 0.01
+                        local target_center_x = zoom_target.raw_center.x
+                        local target_center_y = zoom_target.raw_center.y
+
+                        if math.abs(target_center_x - center_x) <= deadzone_x then
+                            target_center_x = center_x
+                        else
+                            target_center_x = target_center_x - (target_center_x > center_x and deadzone_x or -deadzone_x)
+                        end
+                        if math.abs(target_center_y - center_y) <= deadzone_y then
+                            target_center_y = center_y
+                        else
+                            target_center_y = target_center_y - (target_center_y > center_y and deadzone_y or -deadzone_y)
+                        end
+
+                        zoom_target.crop.x = clamp(0, zoom_info.source_size.width - zoom_target.crop.w,
+                            target_center_x - zoom_target.crop.w * 0.5)
+                        zoom_target.crop.y = clamp(0, zoom_info.source_size.height - zoom_target.crop.h,
+                            target_center_y - zoom_target.crop.h * 0.5)
+
+                        local frame_seconds = obs.obs_get_frame_interval_ns() / 1000000000
+                        local stiffness = follow_stiffness
+                        crop_filter_info.x, follow_velocity.x = spring_step(
+                            crop_filter_info.x,
+                            follow_velocity.x,
+                            zoom_target.crop.x,
+                            0,
+                            zoom_info.source_size.width - zoom_target.crop.w,
+                            frame_seconds,
+                            stiffness)
+                        crop_filter_info.y, follow_velocity.y = spring_step(
+                            crop_filter_info.y,
+                            follow_velocity.y,
+                            zoom_target.crop.y,
+                            0,
+                            zoom_info.source_size.height - zoom_target.crop.h,
+                            frame_seconds,
+                            stiffness)
                         set_crop_settings(crop_filter_info)
 
                         -- Check to see if the mouse has stopped moving long enough to create a new safe zone
@@ -309,6 +392,7 @@ function on_timer()
                     locked_center = { x = zoom_target.clamped_center.x, y = zoom_target.clamped_center.y }
                     log("Cursor stopped. Tracking locked to " .. locked_center.x .. ", " .. locked_center.y)
                 end
+                reset_follow_velocity()
             end
 
             if should_stop_timer then
@@ -349,14 +433,14 @@ function script_properties()
     obs.obs_property_set_long_description(follow_outside_bounds,
         "When enabled the mouse will be tracked even when the cursor is outside the bounds of the zoom source")
 
-    local follow_speed = obs.obs_properties_add_float_slider(props, "follow_speed", "Follow Speed", 0.01, 1, 0.01)
-    local follow_border = obs.obs_properties_add_int_slider(props, "follow_border", "Follow Border", 0, 50, 1)
+    local follow_speed = obs.obs_properties_add_int_slider(props, "follow_speed", "Pan Stiffness", 10, 100, 1)
+    local follow_border = obs.obs_properties_add_int_slider(props, "follow_border", "Follow Dead Zone", 0, 50, 1)
     local safezone_sense = obs.obs_properties_add_int_slider(props,
         "follow_safezone_sensitivity", "Lock Sensitivity", 1, 20, 1)
     local follow_auto_lock = obs.obs_properties_add_bool(props, "follow_auto_lock", "Auto Lock on reverse direction ")
     obs.obs_property_set_long_description(follow_auto_lock,
-        "When enabled moving the mouse to edge of the zoom source will begin tracking,\n" ..
-        "but moving back towards the center will stop tracking simliar to panning the camera in a RTS game")
+        "When enabled moving the mouse out of the dead zone will begin tracking,\n" ..
+        "but moving back towards the center will stop tracking similar to panning the camera in an RTS game")
 
     local allow_all = obs.obs_properties_add_bool(props, "allow_all_sources", "Allow any zoom source ")
     obs.obs_property_set_long_description(allow_all, "Enable to allow selecting any source as the Zoom Source\n" ..
@@ -428,7 +512,7 @@ function script_update(settings)
     zoom_speed = obs.obs_data_get_double(settings, "zoom_speed")
     use_auto_follow_mouse = obs.obs_data_get_bool(settings, "follow")
     use_follow_outside_bounds = obs.obs_data_get_bool(settings, "follow_outside_bounds")
-    follow_speed = obs.obs_data_get_double(settings, "follow_speed")
+    follow_stiffness = get_follow_stiffness(settings)
     follow_border = obs.obs_data_get_int(settings, "follow_border")
     follow_safezone_sensitivity = obs.obs_data_get_int(settings, "follow_safezone_sensitivity")
     use_follow_auto_lock = obs.obs_data_get_bool(settings, "follow_auto_lock")
@@ -458,8 +542,8 @@ function script_update(settings)
         monitor_override_h ~= old_h or
         monitor_override_sx ~= old_sx or
         monitor_override_sy ~= old_sy or
-        monitor_override_w ~= old_dw or
-        monitor_override_h ~= old_dh then
+        monitor_override_dw ~= old_dw or
+        monitor_override_dh ~= old_dh then
         monitor_info = get_monitor_info(source)
     end
 end
@@ -553,13 +637,7 @@ function get_mouse_pos()
         if osx_lib ~= nil and osx_nsevent ~= nil and osx_mouse_location ~= nil then
             local point = osx_mouse_location(osx_nsevent.class, osx_nsevent.sel)
             mouse.x = point.x
-            if monitor_info ~= nil then
-                if monitor_info.display_height > 0 then
-                    mouse.y = monitor_info.display_height - point.y
-                else
-                    mouse.y = monitor_info.height - point.y
-                end
-            end
+            mouse.y = point.y
         end
     end
 
@@ -721,7 +799,7 @@ function get_monitor_info(source)
                         end
 
                         local item_count = obs.obs_property_list_item_count(monitor_id_prop)
-                        for i = 0, item_count do
+                        for i = 0, item_count - 1 do
                             local name = obs.obs_property_list_item_name(monitor_id_prop, i)
                             local value
                             if dc_info.prop_type == "string" then
@@ -747,19 +825,37 @@ function get_monitor_info(source)
                         local x, y = found:match("(-?%d+),(-?%d+)")
                         local width, height = found:match("(%d+)x(%d+)")
 
-                        info = { x = 0, y = 0, width = 0, height = 0 }
-                        info.x = tonumber(x, 10)
-                        info.y = tonumber(y, 10)
-                        info.width = tonumber(width, 10)
-                        info.height = tonumber(height, 10)
-                        info.scale_x = 1
-                        info.scale_y = 1
-                        info.display_width = info.width
-                        info.display_height = info.height
+                        if not x or not y or not width or not height then
+                            info = nil
+                        else
+                            info = {
+                                x = tonumber(x, 10),
+                                y = tonumber(y, 10),
+                                width = tonumber(width, 10),
+                                height = tonumber(height, 10),
+                                scale_x = 1,
+                                scale_y = 1,
+                                display_width = tonumber(width, 10),
+                                display_height = tonumber(height, 10)
+                            }
 
-                        log("Parsed the following display information\n" .. format_table(info))
+                            -- OBS reports the display frame in logical points, while
+                            -- the captured source uses backing pixels on Retina displays.
+                            if ffi.os == "OSX" then
+                                local source_width = obs.obs_source_get_width(source)
+                                local source_height = obs.obs_source_get_height(source)
+                                if source_width > 0 and info.width > 0 then
+                                    info.scale_x = source_width / info.width
+                                end
+                                if source_height > 0 and info.height > 0 then
+                                    info.scale_y = source_height / info.height
+                                end
+                            end
 
-                        if info.width == 0 and info.height == 0 then
+                            log("Parsed the following display information\n" .. format_table(info))
+                        end
+
+                        if not info or info.width <= 0 or info.height <= 0 then
                             info = nil
                         end
                     else
@@ -803,15 +899,7 @@ function is_display_capture(source_to_check)
     if source_to_check ~= nil then
         local dc_info = get_dc_info()
         if dc_info ~= nil then
-            -- Do a quick check to ensure this is a display capture
-            if allow_all_sources then
-                local source_type = obs.obs_source_get_id(source_to_check)
-                if source_type == dc_info.source_id then
-                    return true
-                end
-            else
-                return true
-            end
+            return obs.obs_source_get_id(source_to_check) == dc_info.source_id
         end
     end
 
@@ -827,6 +915,7 @@ function release_sceneitem()
     end
 
     zoom_state = ZoomState.None
+    reset_follow_velocity()
 
     if sceneitem ~= nil then
         if crop_filter ~= nil and source ~= nil then
@@ -945,7 +1034,6 @@ function refresh_sceneitem(find_newest)
                 if not sceneitem then
                     log("WARNING: Source not part of the current scene hierarchy.\n" ..
                         "         Try selecting a different zoom source or switching scenes.")
-                    obs.obs_sceneitem_release(sceneitem)
                     obs.obs_source_release(source)
 
                     sceneitem = nil
@@ -1159,7 +1247,13 @@ function get_target_position(zoom)
     -- so a second monitor might start at x:1920, y:0 for example, so when we click at 1920,0 we want it to look like we clicked 0,0 on the source.
     if monitor_info then
         mouse.x = mouse.x - monitor_info.x
-        mouse.y = mouse.y - monitor_info.y
+        if ffi.os == "OSX" then
+            -- NSEvent coordinates use a bottom-left origin. Convert the
+            -- selected display's local coordinate to a top-left origin.
+            mouse.y = monitor_info.height - (mouse.y - monitor_info.y)
+        else
+            mouse.y = mouse.y - monitor_info.y
+        end
     end
 
     -- Now offset the mouse by the crop top-left because if we cropped 100px off of the display clicking at 100,0 should really be the top-left 0,0
@@ -1207,6 +1301,9 @@ end
 function on_toggle_follow(pressed)
     if pressed then
         is_following_mouse = not is_following_mouse
+        if not is_following_mouse then
+            reset_follow_velocity()
+        end
         log("Tracking mouse is " .. (is_following_mouse and "on" or "off"))
 
         if is_following_mouse and zoom_state == ZoomState.ZoomedIn then
@@ -1278,7 +1375,7 @@ function log_current_settings()
         zoom_speed = zoom_speed,
         use_auto_follow_mouse = use_auto_follow_mouse,
         use_follow_outside_bounds = use_follow_outside_bounds,
-        follow_speed = follow_speed,
+        follow_stiffness = follow_stiffness,
         follow_border = follow_border,
         follow_safezone_sensitivity = follow_safezone_sensitivity,
         use_follow_auto_lock = use_follow_auto_lock,
@@ -1310,9 +1407,9 @@ function on_print_help()
         "Zoom Speed: The speed of the zoom in/out animation\n" ..
         "Auto follow mouse: True to track the cursor while you are zoomed in\n" ..
         "Follow outside bounds: True to track the cursor even when it is outside the bounds of the source\n" ..
-        "Follow Speed: The speed at which the zoomed area will follow the mouse when tracking\n" ..
-        "Follow Border: The %distance from the edge of the source that will re-enable mouse tracking\n" ..
-        "Lock Sensitivity: How close the tracking needs to get before it locks into position and stops tracking until you enter the follow border\n" ..
+        "Pan Stiffness: How strongly the zoomed area responds while following the mouse\n" ..
+        "Follow Dead Zone: The percentage of half the visible frame where mouse movement will not move the view\n" ..
+        "Lock Sensitivity: How close the tracking needs to get before it locks into position and stops tracking until you enter the dead zone\n" ..
         "Auto Lock on reverse direction: Automatically stop tracking if you reverse the direction of the mouse\n" ..
         "Show all sources: True to allow selecting any source as the Zoom Source - You MUST set manual source position for non-display capture sources\n" ..
         "Set manual source position: True to override the calculated x/y (topleft position), width/height (size), and scaleX/scaleY (canvas scale factor) for the selected source\n" ..
@@ -1358,7 +1455,7 @@ function script_load(settings)
     zoom_speed = obs.obs_data_get_double(settings, "zoom_speed")
     use_auto_follow_mouse = obs.obs_data_get_bool(settings, "follow")
     use_follow_outside_bounds = obs.obs_data_get_bool(settings, "follow_outside_bounds")
-    follow_speed = obs.obs_data_get_double(settings, "follow_speed")
+    follow_stiffness = get_follow_stiffness(settings)
     follow_border = obs.obs_data_get_int(settings, "follow_border")
     follow_safezone_sensitivity = obs.obs_data_get_int(settings, "follow_safezone_sensitivity")
     use_follow_auto_lock = obs.obs_data_get_bool(settings, "follow_auto_lock")
@@ -1410,8 +1507,14 @@ function script_unload()
             obs.source_list_release(transitions)
         end
 
-        obs.obs_hotkey_unregister(on_toggle_zoom)
-        obs.obs_hotkey_unregister(on_toggle_follow)
+        if hotkey_zoom_id ~= nil then
+            obs.obs_hotkey_unregister(hotkey_zoom_id)
+            hotkey_zoom_id = nil
+        end
+        if hotkey_follow_id ~= nil then
+            obs.obs_hotkey_unregister(hotkey_follow_id)
+            hotkey_follow_id = nil
+        end
         obs.obs_frontend_remove_event_callback(on_frontend_event)
         release_sceneitem()
     end
@@ -1427,8 +1530,8 @@ function script_defaults(settings)
     obs.obs_data_set_default_double(settings, "zoom_speed", 0.06)
     obs.obs_data_set_default_bool(settings, "follow", true)
     obs.obs_data_set_default_bool(settings, "follow_outside_bounds", false)
-    obs.obs_data_set_default_double(settings, "follow_speed", 0.25)
-    obs.obs_data_set_default_int(settings, "follow_border", 8)
+    obs.obs_data_set_default_int(settings, "follow_speed", 42)
+    obs.obs_data_set_default_int(settings, "follow_border", 25)
     obs.obs_data_set_default_int(settings, "follow_safezone_sensitivity", 4)
     obs.obs_data_set_default_bool(settings, "follow_auto_lock", false)
     obs.obs_data_set_default_bool(settings, "allow_all_sources", false)
