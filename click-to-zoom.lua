@@ -553,13 +553,7 @@ function get_mouse_pos()
         if osx_lib ~= nil and osx_nsevent ~= nil and osx_mouse_location ~= nil then
             local point = osx_mouse_location(osx_nsevent.class, osx_nsevent.sel)
             mouse.x = point.x
-            if monitor_info ~= nil then
-                if monitor_info.display_height > 0 then
-                    mouse.y = monitor_info.display_height - point.y
-                else
-                    mouse.y = monitor_info.height - point.y
-                end
-            end
+            mouse.y = point.y
         end
     end
 
@@ -760,6 +754,19 @@ function get_monitor_info(source)
                                 display_width = tonumber(width, 10),
                                 display_height = tonumber(height, 10)
                             }
+
+                            -- OBS reports the display frame in logical points, while
+                            -- the captured source uses backing pixels on Retina displays.
+                            if ffi.os == "OSX" then
+                                local source_width = obs.obs_source_get_width(source)
+                                local source_height = obs.obs_source_get_height(source)
+                                if source_width > 0 and info.width > 0 then
+                                    info.scale_x = source_width / info.width
+                                end
+                                if source_height > 0 and info.height > 0 then
+                                    info.scale_y = source_height / info.height
+                                end
+                            end
 
                             log("Parsed the following display information\n" .. format_table(info))
                         end
@@ -1155,7 +1162,13 @@ function get_target_position(zoom)
     -- so a second monitor might start at x:1920, y:0 for example, so when we click at 1920,0 we want it to look like we clicked 0,0 on the source.
     if monitor_info then
         mouse.x = mouse.x - monitor_info.x
-        mouse.y = mouse.y - monitor_info.y
+        if ffi.os == "OSX" then
+            -- NSEvent coordinates use a bottom-left origin. Convert the
+            -- selected display's local coordinate to a top-left origin.
+            mouse.y = monitor_info.height - (mouse.y - monitor_info.y)
+        else
+            mouse.y = mouse.y - monitor_info.y
+        end
     end
 
     -- Now offset the mouse by the crop top-left because if we cropped 100px off of the display clicking at 100,0 should really be the top-left 0,0
