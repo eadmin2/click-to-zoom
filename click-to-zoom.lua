@@ -458,8 +458,8 @@ function script_update(settings)
         monitor_override_h ~= old_h or
         monitor_override_sx ~= old_sx or
         monitor_override_sy ~= old_sy or
-        monitor_override_w ~= old_dw or
-        monitor_override_h ~= old_dh then
+        monitor_override_dw ~= old_dw or
+        monitor_override_dh ~= old_dh then
         monitor_info = get_monitor_info(source)
     end
 end
@@ -721,7 +721,7 @@ function get_monitor_info(source)
                         end
 
                         local item_count = obs.obs_property_list_item_count(monitor_id_prop)
-                        for i = 0, item_count do
+                        for i = 0, item_count - 1 do
                             local name = obs.obs_property_list_item_name(monitor_id_prop, i)
                             local value
                             if dc_info.prop_type == "string" then
@@ -747,19 +747,24 @@ function get_monitor_info(source)
                         local x, y = found:match("(-?%d+),(-?%d+)")
                         local width, height = found:match("(%d+)x(%d+)")
 
-                        info = { x = 0, y = 0, width = 0, height = 0 }
-                        info.x = tonumber(x, 10)
-                        info.y = tonumber(y, 10)
-                        info.width = tonumber(width, 10)
-                        info.height = tonumber(height, 10)
-                        info.scale_x = 1
-                        info.scale_y = 1
-                        info.display_width = info.width
-                        info.display_height = info.height
+                        if not x or not y or not width or not height then
+                            info = nil
+                        else
+                            info = {
+                                x = tonumber(x, 10),
+                                y = tonumber(y, 10),
+                                width = tonumber(width, 10),
+                                height = tonumber(height, 10),
+                                scale_x = 1,
+                                scale_y = 1,
+                                display_width = tonumber(width, 10),
+                                display_height = tonumber(height, 10)
+                            }
 
-                        log("Parsed the following display information\n" .. format_table(info))
+                            log("Parsed the following display information\n" .. format_table(info))
+                        end
 
-                        if info.width == 0 and info.height == 0 then
+                        if not info or info.width <= 0 or info.height <= 0 then
                             info = nil
                         end
                     else
@@ -803,15 +808,7 @@ function is_display_capture(source_to_check)
     if source_to_check ~= nil then
         local dc_info = get_dc_info()
         if dc_info ~= nil then
-            -- Do a quick check to ensure this is a display capture
-            if allow_all_sources then
-                local source_type = obs.obs_source_get_id(source_to_check)
-                if source_type == dc_info.source_id then
-                    return true
-                end
-            else
-                return true
-            end
+            return obs.obs_source_get_id(source_to_check) == dc_info.source_id
         end
     end
 
@@ -945,7 +942,6 @@ function refresh_sceneitem(find_newest)
                 if not sceneitem then
                     log("WARNING: Source not part of the current scene hierarchy.\n" ..
                         "         Try selecting a different zoom source or switching scenes.")
-                    obs.obs_sceneitem_release(sceneitem)
                     obs.obs_source_release(source)
 
                     sceneitem = nil
@@ -1410,8 +1406,14 @@ function script_unload()
             obs.source_list_release(transitions)
         end
 
-        obs.obs_hotkey_unregister(on_toggle_zoom)
-        obs.obs_hotkey_unregister(on_toggle_follow)
+        if hotkey_zoom_id ~= nil then
+            obs.obs_hotkey_unregister(hotkey_zoom_id)
+            hotkey_zoom_id = nil
+        end
+        if hotkey_follow_id ~= nil then
+            obs.obs_hotkey_unregister(hotkey_follow_id)
+            hotkey_follow_id = nil
+        end
         obs.obs_frontend_remove_event_callback(on_frontend_event)
         release_sceneitem()
     end
